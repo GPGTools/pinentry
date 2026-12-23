@@ -19,6 +19,12 @@
  02111-1307, USA
 */
 
+#import <libproc.h>
+#import <limits.h>
+#import <sys/proc.h>
+#import <sys/utsname.h>
+#import <unistd.h>
+
 #import "AppDelegate.h"
 #import "pinentry.h"
 #import "PinentryMac.h"
@@ -145,6 +151,97 @@ NSDictionary *parseUserData(pinentry_t pe) {
 	return dict;
 }
 
+// A PID alone does not identify a process. Check its start time around name
+// lookups and reject parents that started after their children.
+static uint64_t processStart(pid_t pid, struct proc_bsdinfo *info) {
+	if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info, sizeof(*info)) != sizeof(*info) ||
+		info->pbi_pid != (uint32_t)pid || info->pbi_uid != getuid() || info->pbi_status == SZOMB) {
+		return 0;
+	}
+	return info->pbi_start_tvsec * 1000000 + info->pbi_start_tvusec;
+}
+
+// Best-effort display only. The agent supplies no process start time.
+static NSString *callerDescription(pinentry_t pe) {
+	struct utsname host;
+	if (pe->owner_pid <= 1 || pe->owner_pid > INT_MAX ||
+		pe->owner_uid < 0 || (uid_t)pe->owner_uid != getuid() ||
+		!pe->owner_host || uname(&host) || strcmp(pe->owner_host, host.nodename)) {
+		return nil;
+	}
+
+	struct proc_bsdinfo info;
+	uint64_t latestStart = processStart(getpid(), &info);
+	pid_t owner = (pid_t)pe->owner_pid;
+	pid_t pid = owner;
+	uint64_t ownerStart = 0;
+	NSMutableSet *visited = [NSMutableSet setWithObject:@(getpid())];
+	NSMutableArray *chain = [NSMutableArray array];
+	NSString *application = nil;
+	NSMutableCharacterSet *unsafe = [[NSCharacterSet controlCharacterSet] mutableCopy];
+	[unsafe formUnionWithCharacterSet:[NSCharacterSet newlineCharacterSet]];
+
+	while (pid > 1 && chain.count < 12 && ![visited containsObject:@(pid)]) {
+		[visited addObject:@(pid)];
+		uint64_t start = processStart(pid, &info);
+		if (!start && chain.count) {
+			// Terminal runs the shell through setuid login. Only its short
+			// process info is available to the user who started it.
+			struct proc_bsdshortinfo parent;
+			if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &parent, sizeof(parent)) == sizeof(parent) &&
+				parent.pbsi_pid == (uint32_t)pid && parent.pbsi_status != SZOMB &&
+				parent.pbsi_ruid == getuid() && parent.pbsi_uid == 0 &&
+				!strncmp(parent.pbsi_comm, "login", sizeof(parent.pbsi_comm))) {
+				[chain insertObject:@"login" atIndex:0];
+				pid = parent.pbsi_ppid;
+				continue;
+			}
+		}
+		if (!start || start > latestStart) {
+			break;
+		}
+
+		if (pid == owner) {
+			ownerStart = start;
+		}
+
+		NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+		NSString *name = app.bundleURL ? app.localizedName : nil;
+		BOOL foundApplication = name.length > 0;
+		if (!foundApplication) {
+			char path[PROC_PIDPATHINFO_MAXSIZE];
+			if (proc_pidpath(pid, path, sizeof(path)) <= 0) {
+				break;
+			}
+			name = [NSString stringWithUTF8String:path].lastPathComponent;
+		}
+		// Keep untrusted names on one line and bound the size of the dialog.
+		name = [[name componentsSeparatedByCharactersInSet:unsafe] componentsJoinedByString:@" "];
+		name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+		if (!name.length || processStart(pid, &info) != start) {
+			break;
+		}
+
+		if (name.length > 40) {
+			NSRange range = [name rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 39)];
+			name = [[name substringWithRange:range] stringByAppendingString:@"…"];
+		}
+		[chain insertObject:name atIndex:0];
+		if (foundApplication) {
+			application = name;
+			break;
+		}
+		latestStart = start;
+		pid = info.pbi_ppid;
+	}
+
+	if (!chain.count || processStart(owner, &info) != ownerStart) {
+		return nil;
+	}
+	return [NSString stringWithFormat:NSLocalizedString(@"Requested by: %@\nProcess chain: %@\nCaller PID: %lu", nil),
+			application ?: chain.lastObject, [chain componentsJoinedByString:@" → "], pe->owner_pid];
+}
+
 static int mac_cmd_handler (pinentry_t pe) {
 	@autoreleasepool {
 		static NSString *lastCacheIdUsed = nil; // The cacheId used the last time, to return a passphrase from the keychain.
@@ -233,6 +330,11 @@ static int mac_cmd_handler (pinentry_t pe) {
 		}
 
 		if (pe->pin) { // A passphrase is requested.
+			NSString *caller = callerDescription(pe);
+			if (caller) {
+				pinentry.descriptionText = pinentry.descriptionText.length ?
+					[NSString stringWithFormat:@"%@\n\n%@", pinentry.descriptionText, caller] : caller;
+			}
 			if (pe->prompt) {
 				pinentry.promptText = [NSString gpgStringWithCString:pe->prompt];
 			}

@@ -3,3 +3,4 @@
 "OK" = "OK";
 "Cancel" = "Abbrechen";
 "Repeat:" = "Wiederholen:";
+"Requested by: %@\nProcess chain: %@\nCaller PID: %lu" = "Angefordert von: %@\nProzesskette: %@\nAufrufer-PID: %lu";
